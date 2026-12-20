@@ -1,0 +1,19 @@
+{
+  "name": "omp-auto-approve",
+  "version": "0.1.0",
+  "description": "Local Oh My Pi extension for conservative, target-model-backed automatic tool approval",
+  "type": "module",
+  "main": "index.mjs",
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "omp": {
+    "extensions": [
+      "./index.mjs"
+    ]
+  },
+  "license": "MIT"
+}
