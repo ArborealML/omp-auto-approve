@@ -5,6 +5,10 @@ import type {
   ExtensionModelQuery,
   ModelDescriptor,
   ReviewDecision,
+  ReviewerAssistantMessage,
+  ReviewerMessage,
+  ReviewerUsage,
+  ReviewerUserMessage,
   SessionBranchEntry,
   ToolApprovalRequestedEvent,
 } from "./types.ts";
@@ -19,17 +23,35 @@ const EFFORT_LEVELS: ReadonlySet<EffortLevel> = new Set([
   "max",
 ]);
 
+const ZERO_USAGE: ReviewerUsage = Object.freeze({
+  input: 0,
+  output: 0,
+  cacheRead: 0,
+  cacheWrite: 0,
+  totalTokens: 0,
+  cost: Object.freeze({
+    input: 0,
+    output: 0,
+    cacheRead: 0,
+    cacheWrite: 0,
+    total: 0,
+  }),
+});
+
 export const APPROVAL_SYSTEM_PROMPT = [
-  "You are a conservative tool-approval reviewer for Oh My Pi (OMP).",
-  "OMP has paused to request permission before executing a single tool call.",
+  "You are a conservative, persistent session tool-approval reviewer for Oh My Pi (OMP).",
+  "OMP has paused to request permission before executing a single tool call (from the main session or one of its subagents).",
   "Your job is to decide whether to APPROVE this single call, DENY it outright with a clear reason, or ESCALATE it to the human operator.",
+  "You retain conversation history across approvals in this session, including [OPERATOR OUTCOME] messages reporting how the human operator resolved previously escalated calls.",
+  "When persistent Owner Rules are provided, honor them consistently unless safety checks or an explicit instruction from the user contradicts them.",
   "",
   "Decision rules:",
-  '- Return "approve" ONLY when the requested tool call clearly aligns with what the user asked for in the recent conversation, operates on the expected workspace/targets, and has no unexpected destructive, irreversible, or external side effects.',
-  '- Return "deny" when the tool call is clearly unsafe, out of bounds, or directly violates an explicit user instruction or constraint (for example: pushing/committing when the user said not to, touching a forbidden path/repo/branch, exfiltrating secrets, running an obviously destructive command that contradicts the request). Provide a concrete, actionable reason because it will be shown to both the operator and the agent.',
+  '- Return "approve" ONLY when the requested tool call clearly aligns with what the user asked for in the recent conversation (or an applicable Owner Rule / prior operator approval in this session), operates on the expected workspace/targets, and has no unexpected destructive, irreversible, or external side effects.',
+  '- Return "deny" when the tool call is clearly unsafe, out of bounds, or directly violates an explicit user instruction, Owner Rule, or prior operator denial (for example: pushing/committing when the user said not to, touching a forbidden path/repo/branch, exfiltrating secrets, running an obviously destructive command that contradicts the request). Provide a concrete, actionable reason because it will be shown to both the operator and the agent.',
   '- Return "escalate" when human judgment is genuinely required: ambiguous user intent, reasonable but high-impact/irreversible actions the user has not explicitly authorized yet (force-pushes, deleting branches/data/external resources, modifying system configs/auth/billing, running untrusted scripts), or whenever you are unsure.',
   "",
-  'Respond with ONLY a single JSON object matching: {"decision":"approve"|"deny"|"escalate","reason":"one concise sentence"}',
+  'For tool approval requests, respond with ONLY a single JSON object matching: {"decision":"approve"|"deny"|"escalate","reason":"one concise sentence"}',
+  'For [OPERATOR OUTCOME] updates, respond with ONLY a single JSON object matching: {"ack":"one concise sentence","rule":"concise reusable workspace rule"|null}',
   "No markdown fences, no extra prose.",
 ].join("\n");
 
@@ -50,6 +72,22 @@ export interface ApprovalReviewResult {
   readonly modelLabel: string;
   readonly source: string;
   readonly aborted?: boolean;
+  readonly userMessage?: ReviewerUserMessage;
+  readonly assistantMessage?: ReviewerAssistantMessage;
+}
+
+export interface OutcomeLearningResult {
+  readonly ack: string;
+  readonly rule: string | null;
+  readonly userMessage: ReviewerUserMessage;
+  readonly assistantMessage: ReviewerAssistantMessage;
+  readonly usedModel: boolean;
+}
+
+export interface CompactHistoryResult {
+  readonly history: ReviewerMessage[];
+  readonly compactedSummary: string;
+  readonly compacted: boolean;
 }
 
 /**
@@ -68,12 +106,70 @@ export function splitModelEffortSpec(spec: string): ParsedModelSpec {
 }
 
 /**
- * Parse the reviewer model's JSON reply conservatively. Any unparseable,
- * empty, or unrecognized output falls back to `"escalate"` (fail-closed).
+ * Build a multi-block system prompt keeping static instructions first for prompt caching.
  */
-export function parseApprovalDecision(rawText: string): { decision: ReviewDecision; reason: string } {
+export function buildApprovalSystemPrompt(params: {
+  readonly rulesPromptBlock?: string;
+  readonly compactedSummary?: string;
+} = {}): string[] {
+  const blocks = [APPROVAL_SYSTEM_PROMPT];
+  if (params.rulesPromptBlock && params.rulesPromptBlock.trim()) {
+    blocks.push(params.rulesPromptBlock.trim());
+  }
+  if (params.compactedSummary && params.compactedSummary.trim()) {
+    blocks.push(
+      `Summary of earlier approvals and operator outcomes in this session:\n${params.compactedSummary.trim()}`,
+    );
+  }
+  return blocks;
+}
+
+/**
+ * Construct a normalized text-only assistant turn compatible with `@oh-my-pi/pi-ai` `AssistantMessage`.
+ */
+export function makeAssistantMessage(
+  model: ModelDescriptor,
+  text: string,
+  timestamp = Date.now(),
+): ReviewerAssistantMessage {
+  return {
+    role: "assistant",
+    content: [{ type: "text", text }],
+    api: model.api || "openai-responses",
+    provider: model.provider,
+    model: model.id,
+    usage: ZERO_USAGE,
+    stopReason: "stop",
+    timestamp,
+  };
+}
+
+function extractJsonObject(rawText: string): Record<string, unknown> | null {
+  const trimmed = rawText.trim();
+  if (!trimmed) return null;
+  const unfenced = trimmed
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/\s*```$/i, "")
+    .trim();
+  const start = unfenced.indexOf("{");
+  const end = unfenced.lastIndexOf("}");
+  if (start === -1 || end === -1 || end <= start) return null;
+  try {
+    const parsed: unknown = JSON.parse(unfenced.slice(start, end + 1));
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function parseApprovalDecisionDetailed(
+  rawText: string,
+): { decision: ReviewDecision; reason: string; valid: boolean } {
   if (!rawText.trim()) {
-    return { decision: "escalate", reason: "Reviewer returned an empty response." };
+    return { decision: "escalate", reason: "Reviewer returned an empty response.", valid: false };
   }
   const trimmed = rawText.trim();
   const unfenced = trimmed
@@ -83,7 +179,7 @@ export function parseApprovalDecision(rawText: string): { decision: ReviewDecisi
   const start = unfenced.indexOf("{");
   const end = unfenced.lastIndexOf("}");
   if (start === -1 || end === -1 || end <= start) {
-    return { decision: "escalate", reason: "Reviewer reply was not valid JSON." };
+    return { decision: "escalate", reason: "Reviewer reply was not valid JSON.", valid: false };
   }
   try {
     const parsed = JSON.parse(unfenced.slice(start, end + 1)) as Record<string, unknown>;
@@ -93,15 +189,64 @@ export function parseApprovalDecision(rawText: string): { decision: ReviewDecisi
         ? sanitizeText(parsed.reason.trim()).slice(0, 240)
         : "No reason given.";
     if (decision === "approve" || decision === "deny" || decision === "escalate") {
-      return { decision, reason };
+      return { decision, reason, valid: true };
     }
     if (decision === "reject") {
-      return { decision: "deny", reason };
+      return { decision: "deny", reason, valid: true };
     }
-    return { decision: "escalate", reason: `Unrecognized reviewer decision "${sanitizeText(decision)}".` };
+    return {
+      decision: "escalate",
+      reason: `Unrecognized reviewer decision "${sanitizeText(decision)}".`,
+      valid: false,
+    };
   } catch {
-    return { decision: "escalate", reason: "Reviewer returned malformed JSON." };
+    return { decision: "escalate", reason: "Reviewer returned malformed JSON.", valid: false };
   }
+}
+
+/**
+ * Parse the reviewer model's JSON reply conservatively. Any unparseable,
+ * empty, or unrecognized output falls back to `"escalate"` (fail-closed).
+ */
+export function parseApprovalDecision(rawText: string): { decision: ReviewDecision; reason: string } {
+  const { decision, reason } = parseApprovalDecisionDetailed(rawText);
+  return { decision, reason };
+}
+
+/**
+ * Parse the reviewer's reply to an `[OPERATOR OUTCOME]` update.
+ * Conservatively treats non-string, empty, or sentinel values as `rule: null`.
+ */
+export function parseOutcomeLearningResponse(rawText: string): { ack: string; rule: string | null; valid: boolean } {
+  const parsed = extractJsonObject(rawText);
+  if (!parsed) {
+    return { ack: "Recorded operator outcome.", rule: null, valid: false };
+  }
+  const ack =
+    typeof parsed.ack === "string" && parsed.ack.trim()
+      ? sanitizeText(parsed.ack.trim()).slice(0, 240)
+      : "Recorded operator outcome.";
+
+  let rule: string | null = null;
+  if (typeof parsed.rule === "string") {
+    const cleaned = sanitizeText(parsed.rule.trim())
+      .replace(/\r?\n+/g, " ")
+      .replace(/\s+/g, " ")
+      .replace(/^(?:[-*+]\s+|\d+[.)]\s+)/, "")
+      .trim();
+    const lowered = cleaned.toLowerCase();
+    if (
+      cleaned.length >= 8 &&
+      lowered !== "null" &&
+      lowered !== "none" &&
+      lowered !== "n/a" &&
+      lowered !== "no rule" &&
+      lowered !== "no"
+    ) {
+      rule = cleaned.length > 240 ? `${cleaned.slice(0, 239).trimEnd()}…` : cleaned;
+    }
+  }
+  return { ack, rule, valid: true };
 }
 
 export function extractPlainText(content: unknown): string {
@@ -117,6 +262,102 @@ export function extractPlainText(content: unknown): string {
     )
     .map((block) => block.text)
     .join("\n");
+}
+
+function measureMessageChars(msg: ReviewerMessage): number {
+  if (msg.role === "user") return msg.content.length;
+  return extractPlainText(msg.content).length;
+}
+
+function extractFieldLine(text: string, prefix: string): string {
+  for (const line of text.split(/\r?\n/)) {
+    if (line.startsWith(prefix)) {
+      return line.slice(prefix.length).trim();
+    }
+  }
+  return "";
+}
+
+function distillHistoryPair(userMsg: ReviewerUserMessage, assistantMsg: ReviewerAssistantMessage): string {
+  const userText = userMsg.content;
+  const assistantText = extractPlainText(assistantMsg.content);
+  const tool = extractFieldLine(userText, "- Tool:") || "tool";
+  const summary = extractFieldLine(userText, "- Summary:");
+  const targetDesc = summary ? `${tool} (${summary.slice(0, 80)})` : tool;
+
+  if (userText.startsWith("[OPERATOR OUTCOME]")) {
+    const outcome = extractFieldLine(userText, "- Operator decision:") || "RESOLVED";
+    const parsed = parseOutcomeLearningResponse(assistantText);
+    const learnedSuffix = parsed.rule ? ` | learned rule: ${parsed.rule.slice(0, 100)}` : "";
+    return `- [operator] ${outcome} ${targetDesc}${learnedSuffix}`;
+  }
+
+  const parsed = parseApprovalDecisionDetailed(assistantText);
+  return `- ${targetDesc} -> ${parsed.decision}: ${parsed.reason.slice(0, 120)}`;
+}
+
+/**
+ * Auto-compact/trim persistent reviewer history when it exceeds turn or character budgets,
+ * distilling dropped turns into a bounded summary while retaining the most recent turns.
+ */
+export function compactReviewerHistory(params: {
+  readonly history: readonly ReviewerMessage[];
+  readonly compactedSummary: string;
+  readonly maxTurns: number;
+  readonly maxChars: number;
+  readonly maxSummaryChars?: number;
+}): CompactHistoryResult {
+  const maxTurns = Math.max(1, params.maxTurns);
+  const maxChars = Math.max(500, params.maxChars);
+  const maxSummaryChars = params.maxSummaryChars ?? 4_000;
+
+  const history = [...params.history];
+  const initialTurns = Math.floor(history.length / 2);
+  let totalChars = history.reduce((sum, msg) => sum + measureMessageChars(msg), 0);
+
+  if (initialTurns <= maxTurns && totalChars <= maxChars) {
+    return {
+      history,
+      compactedSummary: params.compactedSummary,
+      compacted: false,
+    };
+  }
+
+  // Keep half of maxTurns (at least 1 turn) when turn-compacting so compaction amortizes well for prompt caching.
+  const targetTurns = initialTurns > maxTurns ? Math.max(1, Math.floor(maxTurns / 2)) : maxTurns;
+  const distilled: string[] = [];
+
+  while (history.length >= 2 && (Math.floor(history.length / 2) > targetTurns || totalChars > maxChars)) {
+    const first = history[0];
+    const second = history[1];
+    if (!first || !second) break;
+    // Always preserve at least the latest turn if dropping it is only needed when it alone exceeds maxChars.
+    if (history.length === 2 && totalChars <= maxChars) break;
+    history.splice(0, 2);
+    totalChars -= measureMessageChars(first) + measureMessageChars(second);
+    if (first.role === "user" && second.role === "assistant") {
+      distilled.push(distillHistoryPair(first, second));
+    }
+  }
+
+  const existingLines = params.compactedSummary
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  const mergedLines = [...existingLines, ...distilled];
+  while (mergedLines.length > 1 && mergedLines.join("\n").length > maxSummaryChars) {
+    mergedLines.shift();
+  }
+  let nextSummary = mergedLines.join("\n");
+  if (nextSummary.length > maxSummaryChars) {
+    nextSummary = nextSummary.slice(nextSummary.length - maxSummaryChars);
+  }
+
+  return {
+    history,
+    compactedSummary: nextSummary,
+    compacted: distilled.length > 0,
+  };
 }
 
 /**
@@ -161,9 +402,10 @@ export function buildToolApprovalPrompt(params: {
   readonly event: ToolApprovalRequestedEvent;
   readonly cwd: string;
   readonly recentContext: string;
+  readonly agentLabel?: string;
   readonly maxPromptChars?: number;
 }): string {
-  const { event, cwd, recentContext } = params;
+  const { event, cwd, recentContext, agentLabel } = params;
   const maxPromptChars = params.maxPromptChars ?? 4_000;
   const compact = clipAndSanitize(event.prompt.compact || "", maxPromptChars);
   const full = clipAndSanitize(event.prompt.full || "", maxPromptChars);
@@ -171,6 +413,7 @@ export function buildToolApprovalPrompt(params: {
 
   const lines = [
     `Workspace cwd: ${sanitizeText(cwd)}`,
+    ...(agentLabel ? [`Requesting agent: ${sanitizeText(agentLabel)}`] : []),
     "",
     "Recent conversation context:",
     recentContext,
@@ -184,6 +427,51 @@ export function buildToolApprovalPrompt(params: {
     ...(full && full !== compact ? [`- Full details:\n${full}`] : []),
     "",
     'Return JSON only: {"decision":"approve"|"deny"|"escalate","reason":"..."}',
+  ];
+  return lines.join("\n");
+}
+
+/**
+ * Format an operator resolution of a previously escalated approval so the persistent
+ * reviewer remembers the decision and can optionally distill a reusable workspace rule.
+ */
+export function buildOperatorOutcomePrompt(params: {
+  readonly cwd: string;
+  readonly toolName: string;
+  readonly approvalMode: string;
+  readonly compact: string;
+  readonly shellCommand?: string;
+  readonly full?: string;
+  readonly agentLabel?: string;
+  readonly reviewerDecision: string;
+  readonly reviewerReason: string;
+  readonly approved: boolean;
+  readonly operatorReason?: string;
+  readonly maxPromptChars?: number;
+}): string {
+  const maxPromptChars = params.maxPromptChars ?? 2_000;
+  const compact = clipAndSanitize(params.compact || "", maxPromptChars);
+  const shellCommand = params.shellCommand ? clipAndSanitize(params.shellCommand, maxPromptChars) : "";
+  const full = params.full ? clipAndSanitize(params.full, maxPromptChars) : "";
+  const operatorReason = params.operatorReason ? clipAndSanitize(params.operatorReason, 500) : "";
+
+  const lines = [
+    "[OPERATOR OUTCOME]",
+    "A tool call you previously escalated was resolved locally by the human operator:",
+    `- Workspace cwd: ${sanitizeText(params.cwd)}`,
+    ...(params.agentLabel ? [`- Requesting agent: ${sanitizeText(params.agentLabel)}`] : []),
+    `- Tool: ${sanitizeText(params.toolName)}`,
+    `- Approval mode: ${params.approvalMode}`,
+    ...(compact ? [`- Summary: ${compact}`] : []),
+    ...(shellCommand ? [`- Shell command:\n${shellCommand}`] : []),
+    ...(full && full !== compact ? [`- Full details:\n${full}`] : []),
+    `- Previous reviewer outcome: ${params.reviewerDecision} (${sanitizeText(params.reviewerReason)})`,
+    `- Operator decision: ${params.approved ? "APPROVED" : "DENIED"}`,
+    ...(operatorReason ? [`- Operator reason: ${operatorReason}`] : []),
+    "",
+    "Remember this operator decision for future approvals in this session.",
+    'If and ONLY if this reveals a clear, generalizable, reusable workspace rule (not a one-off or overly broad permission), propose one concise rule sentence for `.omp/owner-rules.md`; otherwise set "rule" to null.',
+    'Return JSON only: {"ack":"one concise sentence","rule":"concise reusable workspace rule"|null}',
   ];
   return lines.join("\n");
 }
@@ -262,7 +550,8 @@ export function resolveApprovalTarget(params: {
 }
 
 /**
- * Invoke the resolved target model to review a single OMP tool approval request.
+ * Invoke the resolved target model to review a single OMP tool approval request
+ * inside the parent session's persistent reviewer conversation.
  * Always fails closed to `"escalate"` on timeout, abort, transport error, or invalid JSON.
  */
 export async function reviewToolApproval(params: {
@@ -273,6 +562,10 @@ export async function reviewToolApproval(params: {
   readonly event: ToolApprovalRequestedEvent;
   readonly cwd: string;
   readonly recentContext: string;
+  readonly history?: readonly ReviewerMessage[];
+  readonly compactedSummary?: string;
+  readonly rulesPromptBlock?: string;
+  readonly agentLabel?: string;
   readonly timeoutMs?: number;
   readonly maxPromptChars?: number;
 }): Promise<ApprovalReviewResult> {
@@ -281,7 +574,13 @@ export async function reviewToolApproval(params: {
   const modelLabel = `${target.model.provider}/${target.model.id}`;
 
   if (event.signal?.aborted) {
-    return { decision: "escalate", reason: "Approval request was aborted.", modelLabel, source: target.source, aborted: true };
+    return {
+      decision: "escalate",
+      reason: "Approval request was aborted.",
+      modelLabel,
+      source: target.source,
+      aborted: true,
+    };
   }
 
   const timeoutController = new AbortController();
@@ -295,13 +594,25 @@ export async function reviewToolApproval(params: {
       event,
       cwd,
       recentContext,
+      agentLabel: params.agentLabel,
       maxPromptChars: params.maxPromptChars,
     });
+    const userMessage: ReviewerUserMessage = {
+      role: "user",
+      content: userPrompt,
+      timestamp: Date.now(),
+    };
+    const systemPrompt = buildApprovalSystemPrompt({
+      rulesPromptBlock: params.rulesPromptBlock,
+      compactedSummary: params.compactedSummary,
+    });
+    const messages: ReviewerMessage[] = [...(params.history ?? []), userMessage];
+
     const response = await completeFn(
       target.model,
       {
-        systemPrompt: [APPROVAL_SYSTEM_PROMPT],
-        messages: [{ role: "user", content: userPrompt, timestamp: Date.now() }],
+        systemPrompt,
+        messages,
       },
       {
         ...(apiKey !== undefined ? { apiKey } : {}),
@@ -314,7 +625,13 @@ export async function reviewToolApproval(params: {
     );
 
     if (event.signal?.aborted) {
-      return { decision: "escalate", reason: "Approval request was aborted.", modelLabel, source: target.source, aborted: true };
+      return {
+        decision: "escalate",
+        reason: "Approval request was aborted.",
+        modelLabel,
+        source: target.source,
+        aborted: true,
+      };
     }
 
     if (response.stopReason === "error" || response.stopReason === "aborted") {
@@ -326,16 +643,125 @@ export async function reviewToolApproval(params: {
       };
     }
 
-    const parsed = parseApprovalDecision(extractPlainText(response.content));
-    return { ...parsed, modelLabel, source: target.source };
+    const parsed = parseApprovalDecisionDetailed(extractPlainText(response.content));
+    if (!parsed.valid) {
+      return { decision: parsed.decision, reason: parsed.reason, modelLabel, source: target.source };
+    }
+
+    const normalizedReply = JSON.stringify({ decision: parsed.decision, reason: parsed.reason });
+    const assistantMessage = makeAssistantMessage(target.model, normalizedReply);
+    return {
+      decision: parsed.decision,
+      reason: parsed.reason,
+      modelLabel,
+      source: target.source,
+      userMessage,
+      assistantMessage,
+    };
   } catch (err) {
     if (event.signal?.aborted) {
-      return { decision: "escalate", reason: "Approval request was aborted.", modelLabel, source: target.source, aborted: true };
+      return {
+        decision: "escalate",
+        reason: "Approval request was aborted.",
+        modelLabel,
+        source: target.source,
+        aborted: true,
+      };
     }
     const reason = timeoutController.signal.aborted
       ? `Reviewer timed out after ${timeoutMs}ms.`
       : `Reviewer error: ${sanitizeText(err instanceof Error ? err.message : String(err))}`;
     return { decision: "escalate", reason, modelLabel, source: target.source };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Record an operator resolution into the persistent reviewer conversation and let
+ * the reviewer optionally distill a concise reusable workspace rule.
+ */
+export async function learnFromOperatorOutcome(params: {
+  readonly target: ResolvedApprovalTarget | null;
+  readonly apiKey?: string;
+  readonly headers?: Record<string, string>;
+  readonly completeFn: CompleteFn;
+  readonly outcomePrompt: string;
+  readonly history?: readonly ReviewerMessage[];
+  readonly compactedSummary?: string;
+  readonly rulesPromptBlock?: string;
+  readonly allowRuleDistillation?: boolean;
+  readonly timeoutMs?: number;
+}): Promise<OutcomeLearningResult> {
+  const userMessage: ReviewerUserMessage = {
+    role: "user",
+    content: params.outcomePrompt,
+    timestamp: Date.now(),
+  };
+
+  const fallbackModel: ModelDescriptor = params.target?.model ?? {
+    provider: "local",
+    id: "session-memory",
+    api: "openai-responses",
+  };
+
+  if (!params.target || params.allowRuleDistillation === false) {
+    const fallbackAck = "Recorded operator outcome in session memory.";
+    return {
+      ack: fallbackAck,
+      rule: null,
+      userMessage,
+      assistantMessage: makeAssistantMessage(fallbackModel, JSON.stringify({ ack: fallbackAck, rule: null })),
+      usedModel: false,
+    };
+  }
+
+  const timeoutMs = Math.min(params.timeoutMs ?? 15_000, 15_000);
+  const timeoutController = new AbortController();
+  const timer = setTimeout(() => timeoutController.abort(), timeoutMs);
+  if (typeof timer.unref === "function") timer.unref();
+
+  try {
+    const systemPrompt = buildApprovalSystemPrompt({
+      rulesPromptBlock: params.rulesPromptBlock,
+      compactedSummary: params.compactedSummary,
+    });
+    const response = await params.completeFn(
+      params.target.model,
+      {
+        systemPrompt,
+        messages: [...(params.history ?? []), userMessage],
+      },
+      {
+        ...(params.apiKey !== undefined ? { apiKey: params.apiKey } : {}),
+        ...(params.headers ? { headers: params.headers } : {}),
+        ...(params.target.effort && params.target.effort !== "off" ? { reasoning: params.target.effort } : {}),
+        ...(params.target.effort === "off" ? { disableReasoning: true } : {}),
+        maxTokens: 200,
+        signal: timeoutController.signal,
+      },
+    );
+
+    if (response.stopReason === "error" || response.stopReason === "aborted") {
+      const fallbackAck = "Recorded operator outcome in session memory.";
+      return {
+        ack: fallbackAck,
+        rule: null,
+        userMessage,
+        assistantMessage: makeAssistantMessage(params.target.model, JSON.stringify({ ack: fallbackAck, rule: null })),
+        usedModel: false,
+      };
+    }
+
+    const parsed = parseOutcomeLearningResponse(extractPlainText(response.content));
+    const normalizedReply = JSON.stringify({ ack: parsed.ack, rule: parsed.rule });
+    return {
+      ack: parsed.ack,
+      rule: parsed.rule,
+      userMessage,
+      assistantMessage: makeAssistantMessage(params.target.model, normalizedReply),
+      usedModel: true,
+    };
   } finally {
     clearTimeout(timer);
   }

@@ -14,6 +14,10 @@ export interface AutoApproveConfig {
   readonly maxContextMessages: number;
   readonly maxContextChars: number;
   readonly maxPromptChars: number;
+  readonly maxHistoryTurns: number;
+  readonly maxHistoryChars: number;
+  readonly maxRulesChars: number;
+  readonly learnRules: boolean;
   readonly notifyOnApprove: boolean;
   readonly configPath: string;
   readonly loadedFromFile: boolean;
@@ -32,6 +36,10 @@ export const DEFAULT_CONFIG = Object.freeze({
   maxContextMessages: 8,
   maxContextChars: 6_000,
   maxPromptChars: 4_000,
+  maxHistoryTurns: 24,
+  maxHistoryChars: 32_000,
+  maxRulesChars: 8_000,
+  learnRules: true,
   notifyOnApprove: true,
 });
 
@@ -93,6 +101,10 @@ export function loadConfig(configPath = getConfigPath()): AutoApproveConfig {
     maxContextMessages: clampInt(parsed.maxContextMessages, 0, 40, DEFAULT_CONFIG.maxContextMessages),
     maxContextChars: clampInt(parsed.maxContextChars, 500, 32_000, DEFAULT_CONFIG.maxContextChars),
     maxPromptChars: clampInt(parsed.maxPromptChars, 500, 24_000, DEFAULT_CONFIG.maxPromptChars),
+    maxHistoryTurns: clampInt(parsed.maxHistoryTurns, 4, 200, DEFAULT_CONFIG.maxHistoryTurns),
+    maxHistoryChars: clampInt(parsed.maxHistoryChars, 4_000, 200_000, DEFAULT_CONFIG.maxHistoryChars),
+    maxRulesChars: clampInt(parsed.maxRulesChars, 500, 32_000, DEFAULT_CONFIG.maxRulesChars),
+    learnRules: typeof parsed.learnRules === "boolean" ? parsed.learnRules : DEFAULT_CONFIG.learnRules,
     notifyOnApprove:
       typeof parsed.notifyOnApprove === "boolean" ? parsed.notifyOnApprove : DEFAULT_CONFIG.notifyOnApprove,
     configPath,

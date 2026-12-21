@@ -1,42 +1,33 @@
-# omp-auto-approve — Design & Implementation Plan
+# omp-auto-approve — Design & Architecture
 
-**Status:** Implemented & validated (TypeScript, zero runtime dependencies)
+**Status:** Implemented & validated (strict erasable TypeScript, zero runtime dependencies)
 **Target OMP version:** Oh My Pi `19.8.2` (verified against `ArborealML/oh-my-pi` source)
 **Related repositories:**
 - `ArborealML/oh-my-pi` (host runtime & extension API)
 - `ArborealML/omp-antigravity` (shares the `@approval` model role convention; handles Antigravity ACP permissions separately)
 - `ArborealML/omp-companion` (receives escalated approvals via OMP Collab / notification pipeline)
+- `omp-ask-proxy` (shares the `<workspace>/.omp/owner-rules.md` and `~/.omp/agent/owner-rules.md` rules ledgers)
 
 ---
 
 ## 1. Goal
 
-Provide a lightweight, standalone OMP extension that intercepts OMP's native tool approval prompts across all providers and tools, evaluates each pending tool call with a configurable target model (defaulting to the `@approval` role in `/model`), automatically approves clearly safe, in-scope calls (`"once"`), and escalates anything risky, destructive, or ambiguous to the human operator.
+Provide a lightweight, standalone OMP extension (with **no repo read tools**) that intercepts OMP's native tool approval prompts across all providers and tools, evaluates each pending tool call inside a **persistent per-parent-session reviewer conversation** backed by a configurable target model (defaulting to the `@approval` role in `/model`), automatically approves clearly safe, in-scope calls (`"once"`), denies clearly forbidden calls with an actionable reason, and escalates anything risky, destructive, or ambiguous to the human operator — learning from the operator's resolutions over time.
 
 ## 2. Verified OMP 19.8.2 Extension Contract
 
-Verified directly against `packages/coding-agent/src/tools/approval.ts` and `packages/coding-agent/src/extensibility/extensions/types.ts`:
+Verified directly against `packages/coding-agent/src/tools/approval.ts`, `packages/coding-agent/src/session/session-manager.ts`, and `packages/coding-agent/src/extensibility/extensions/types.ts`:
 
 - **Approval modes (`APPROVAL_MODES`):** `"always-ask"`, `"always-ask-cached"`, `"write"`, `"yolo"` (default when unset is `"yolo"`).
-- **Event:** `pi.on("tool_approval_requested", async (event, ctx) => ...)`
-  - Fields on `ToolApprovalRequestedEvent`:
-    - `sessionId: string`
-    - `approvalId: string` (unique per pending approval across concurrent agent loops; pass to `ctx.resolveToolApproval`)
-    - `toolCallId: string`
-    - `toolName: string`
-    - `reason?: string`
-    - `approvalMode: ApprovalMode`
-    - `prompt: ExtensionApprovalPrompt` (`summary`, `full`, `session`, `grants`)
-    - `safetyChecks: boolean` (true when provider safety checks are attached)
-    - `signal?: AbortSignal` (aborts on `Esc` or session switch)
-    - `answerable: boolean` (`false` when headless/no-UI, provider safety checks, or `tools.restrictedFolders`)
-- **Lifecycle semantics (`ApprovalBroker.#settle`):**
-  1. OMP emits `tool_approval_requested` and awaits all handlers **before** opening `presentApproval()` (the interactive host dialog).
-  2. Calling `ctx.resolveToolApproval(event.approvalId, "once")` (or `"deny"`) inside the handler marks the approval settled (`by: "extension"`) so the host dialog never opens.
-  3. Returning without calling `ctx.resolveToolApproval` lets OMP immediately open the host approval dialog (which also broadcasts to Collab guests and sets `inputRequired: true, inputKind: "approval"` in `omp collab list --json`).
-  4. `event.signal` cancels the wait immediately if the user presses `Esc` or switches sessions while a handler is running.
-- **Resolution event:** `pi.on("tool_approval_resolved", (event, ctx) => ...)` reports `{ approvalId, toolName, approved, reason, by: "local" | "extension" }`.
-- **Model role registration:** `pi.registerModelRole("approval", ...)` integrates with `/model`. Note: `omp-antigravity` may also register `"approval"`, so registration must be guarded/idempotent.
+- **Events:**
+  - `pi.on("session_start", (event, ctx) => ...)` — Registers top-level session identity (`sessionId`, `sessionFile`, `cwd`, `agent.id`).
+  - `pi.on("tool_approval_requested", async (event, ctx) => ...)` — Awaited by OMP before opening `presentApproval()`. Calling `ctx.resolveToolApproval(event.approvalId, "once" | "deny")` settles the approval (`by: "extension"`) before the host dialog opens. Returning without resolving lets OMP open the interactive dialog (and broadcast to Collab companions).
+  - `pi.on("tool_approval_resolved", async (event, ctx) => ...)` — Reports `{ sessionId, approvalId, toolCallId, toolName, approved, reason, by: "local" | "extension" }`.
+  - `pi.on("session_shutdown", (event, ctx) => ...)` — Cleans up top-level parent session state; ignores subagent shutdowns (`ctx.agent?.kind === "sub"`).
+- **Agent & session identity:**
+  - `ctx.agent`: `{ kind: "main" | "sub", id, name, depth, parentId? }`
+  - `ctx.sessionManager`: `getSessionId()`, `getSessionFile()`, `getHeader()` (`{ id, cwd, parentSession? }`), `getBranch()`
+- **Model role registration:** Registers the configured role tag (default `"approval"`) idempotently in `modelTags` so it integrates cleanly with `/model` alongside `omp-antigravity`.
 
 ## 3. Implemented File Layout
 
@@ -44,10 +35,11 @@ Verified directly against `packages/coding-agent/src/tools/approval.ts` and `pac
 omp-auto-approve/
 ├── index.ts                   # Thin OMP entry wiring @oh-my-pi/pi-ai + config/registry
 ├── src/
-│   ├── extension.ts           # Extension factory: role tag, tool_approval_requested hook, /approve
+│   ├── extension.ts           # Extension factory: parent-session state, FIFO queue, hooks, /approve
 │   ├── config.ts              # Non-secret config loader (~/.omp/agent/auto-approve.json)
-│   ├── reviewer.ts            # Model resolution, prompt builder, strict JSON parser, completeSimple call
-│   ├── sanitize.ts            # Token/secret redaction for prompts, logs, and notices
+│   ├── reviewer.ts            # Model resolution, multi-turn prompts, history compaction, outcome learning
+│   ├── rules.ts               # Shared owner-rules.md ledger reader/writer (workspace + global)
+│   ├── sanitize.ts            # Token/secret redaction for prompts, logs, rules, and notices
 │   └── types.ts               # Strict structural TypeScript types matching OMP 19.8.2
 ├── types/
 │   └── omp-runtime.d.ts       # Ambient declarations for OMP's runtime-provided packages
@@ -60,19 +52,54 @@ omp-auto-approve/
 └── LICENSE
 ```
 
-## 4. Target Model Resolution
+## 4. Persistent Per-Parent-Session Reviewer & Subagent Routing
 
-Resolution order for each review:
+- **State table:** `Map<parentSessionKey, ParentSessionState>` holds:
+  - Session preferences (`enabled`, `modelOverride`, `autoDeny`, `cwd`)
+  - Persistent multi-turn `history: ReviewerMessage[]` (strictly alternating `user` and normalized `@oh-my-pi/pi-ai`-compatible text-only `assistant` messages)
+  - `compactedSummary: string` (distilled bullets from pruned earlier turns)
+  - `generation: number` (incremented on `/approve reset` so in-flight turns cannot re-commit stale history)
+  - `queue: Promise<void>` (FIFO queue serializing all approval reviews and operator-outcome learning turns for that parent session so concurrent tool approvals never race on history)
+  - Session counters (`approved`, `escalated`, `denied`, `errors`, `rulesLearned`)
+- **Parent-session resolution:**
+  1. Top-level sessions (`ctx.agent?.kind !== "sub"`) register and use their own `sessionId`, indexing `sessionFile`, `cwd`, and `agent.id` for child lookup.
+  2. Subagents (`ctx.agent?.kind === "sub"`) resolve their owning parent key in order:
+     - `ctx.sessionManager?.getHeader?.()?.parentSession` (mapped from parent session file path or session ID)
+     - Tracked main session for that `cwd` (exact match, ancestor workspace match, or sole active main session in process)
+     - `ctx.agent?.parentId` (following registered subagent-to-root mappings for nested subagents)
+     - Fallback to `event.sessionId` / own `sessionId`
+  3. Subagent `session_shutdown` removes only the subagent's `agent.id` mapping and **never** deletes the parent session's state. Only the owning parent session's `session_shutdown` removes its state and pending escalation records.
+- **Prompt caching & history compaction:**
+  - `systemPrompt` is structured as stable blocks: `[APPROVAL_SYSTEM_PROMPT, ownerRulesBlock?, compactedSummaryBlock?]`.
+  - `messages` grows append-only with `(user, assistant)` pairs until `maxHistoryTurns` (default `24`) or `maxHistoryChars` (default `32_000`) is exceeded.
+  - When exceeded, `compactReviewerHistory()` deterministically distills oldest pairs into concise one-line bullets in `compactedSummary` (bounded to 4,000 chars) and retains the most recent turns.
+
+## 5. Shared Owner Rules Ledger (`owner-rules.md`) & Continuous Learning
+
+- **Shared ledger files:**
+  - Global (optional): `~/.omp/agent/owner-rules.md` (respects `PI_CODING_AGENT_DIR`)
+  - Workspace: `<workspace>/.omp/owner-rules.md` (shared with `omp-ask-proxy`)
+  - Both files are bounded (`maxRulesChars`, default `8_000`) and secret-sanitized before being included in the reviewer's system prompt.
+- **Learning from `tool_approval_resolved`:**
+  - Whenever the extension escalates an answerable, non-safety-checked approval while enabled, it records the escalation metadata keyed by `approvalId` (bounded FIFO map).
+  - When `tool_approval_resolved` fires with `event.by === "local"` for a tracked escalation (ignoring aborted approvals), an `[OPERATOR OUTCOME]` turn is enqueued onto the **same persistent parent-session reviewer conversation**.
+  - The reviewer acknowledges the outcome for the remainder of the session and optionally proposes one concise, generalizable workspace rule (`{"ack":"...","rule":"..."|null}`).
+  - Proposed rules are secret-sanitized, normalized, deduplicated against existing global + workspace rules, appended to `<workspace>/.omp/owner-rules.md`, and announced via a concise notice.
+  - Any error during learning fails silently and never disrupts OMP.
+
+## 6. Target Model Resolution
+
+Resolution order for each review and learning turn:
 1. Per-session override set via `/approve model <provider/id[:effort]>`
 2. Explicit `model` in `~/.omp/agent/auto-approve.json`
 3. OMP `modelRoles.approval` (configured via `/model` → `@approval`)
 4. Fallback role `modelRoles.default` (configurable via `fallbackRole`, can be disabled with `""`)
 
 Guardrails:
-- Reject any reviewer model whose provider is `agy` (or any configured `blockedProviders`), because `agy/*` runs a full external ACP agent loop rather than a single-shot review completion.
-- Use OMP's `completeSimple` API (with `maxTokens` bounded, e.g. `256`, and `signal` wired to `AbortSignal.any([event.signal, timeoutController.signal])`).
+- Reject any reviewer model whose provider is `agy` (or any configured `blockedProviders`), because `agy/*` runs an external ACP agent loop rather than a lightweight completion.
+- Uses OMP's `completeSimple` API with bounded `maxTokens` (`256` for reviews, `200` for learning) and `AbortSignal.any([event.signal, timeoutController.signal])`.
 
-## 5. Safety Invariants (Fail-Closed)
+## 7. Safety Invariants (Fail-Closed)
 
 The handler returns immediately (escalating to the human dialog) without invoking the reviewer when any of the following hold:
 - Auto-approval is disabled globally or for the current session (`/approve off`)
@@ -80,72 +107,20 @@ The handler returns immediately (escalating to the human dialog) without invokin
 - `event.safetyChecks === true`
 - `event.toolName` matches `alwaysEscalateTools`
 - `event.signal?.aborted`
-- No eligible non-blocked reviewer model + API key/auth can be resolved
+- No eligible non-blocked reviewer model resolves
 
-When the reviewer runs:
-- Prompt includes: workspace `cwd`, `toolName`, `approvalMode`, `reason`, `prompt.compact`, `prompt.shellCommand` (when present), `prompt.full`, and a bounded, secret-sanitized tail of recent user/assistant messages from `ctx.sessionManager.getBranch()`.
-- Reviewer must return strict JSON:
-  ```json
-  {"decision":"approve"|"deny"|"escalate","reason":"one concise sentence"}
-  ```
-  (`"reject"` is also normalized to `"deny"`.)
-- Handling verdicts:
-  - `"approve"` → `ctx.resolveToolApproval(event.approvalId, "once")`. **Never** passes `"session"` or `{ grant, always: true }`. Emits a concise info notification (`[auto-approve] ALLOW_ONCE <tool> — <reason>`).
-  - `"deny"` → when `autoDeny` is `true` (default), calls `ctx.resolveToolApproval(event.approvalId, "deny")`, notifies the user with the denial reason, and delivers the reason to the agent via `pi.sendMessage(..., { deliverAs: "aside", triggerTurn: false })` so the model knows *why* the call was denied. When `autoDeny` is `false` (`/approve autodeny off`), escalates to the human dialog with the reviewer's warning.
-  - `"escalate"`, timeout, network/provider error, empty reply, or malformed JSON → escalates to the human dialog cleanly.
+Verdict handling:
+- `"approve"` → `ctx.resolveToolApproval(event.approvalId, "once")`. **Never** passes `"session"` or persistent `"always"` grants.
+- `"deny"` → when `autoDeny` is `true` (default), calls `ctx.resolveToolApproval(event.approvalId, "deny")`, notifies the user with the denial reason, and delivers the reason to the agent via `pi.sendMessage(..., { deliverAs: "aside", triggerTurn: false })`. When `autoDeny` is `false` (`/approve autodeny off`), escalates to the human dialog with the reviewer's warning.
+- `"escalate"`, timeout, provider/network error, empty reply, or malformed JSON → escalates cleanly without polluting conversation history.
 
-## 6. Configuration (`~/.omp/agent/auto-approve.json`)
+## 8. Slash Command UX (`/approve`)
 
-Override path with `OMP_AUTO_APPROVE_CONFIG`. Non-secret settings only:
-
-```json
-{
-  "enabled": true,
-  "role": "approval",
-  "fallbackRole": "default",
-  "model": "",
-  "timeoutMs": 25000,
-  "autoDeny": true,
-  "blockedProviders": ["agy"],
-  "alwaysEscalateTools": [],
-  "maxContextMessages": 8,
-  "maxContextChars": 6000,
-  "maxPromptChars": 4000,
-  "notifyOnApprove": true
-}
-```
-
-## 7. Slash Command UX (`/approve`)
-
-Per-session state is keyed by `ctx.sessionManager.getSessionId()` (so subagents and sibling sessions do not clobber each other; cleaned up on `session_shutdown`):
-
-- `/approve` or `/approve status` — Show enabled state, current OMP `approvalMode`, resolved target model + source (`session override` / `config` / `@approval` / `@default`), `autoDeny` mode, and session counters (`approved`, `escalated`, `denied`, `errors`).
-- `/approve on` / `/approve off` — Enable or pause auto-approval for this session.
-- `/approve model <provider/id[:effort]>` — Override the reviewer model for this session.
-- `/approve model reset` — Clear the per-session model override and return to config/`@approval`.
-- `/approve autodeny on|off` — Toggle `autoDeny` for this session.
-
-## 8. Validation & Rollout Plan
-
-1. **Deterministic unit & mock-OMP tests (`npm test`):**
-   - Config loading, clamping, invalid JSON fallback.
-   - Model spec splitting (`provider/id:effort`), role fallback, `agy/*` blocking.
-   - Strict JSON decision parsing (valid JSON, fenced JSON, malformed, unknown verdict, empty → fail-closed `"escalate"`).
-   - Secret redaction in prompts and notices.
-   - Mock OMP harness covering `tool_approval_requested`:
-     - Safe tool → calls `resolveToolApproval(id, "once")` and never grants `"session"`/`"always"`.
-     - `!answerable` and `safetyChecks: true` → bypasses reviewer and escalates.
-     - `alwaysEscalateTools` → bypasses reviewer and escalates.
-     - `"reject"` with `autoDeny: false` vs `autoDeny: true`.
-     - Reviewer timeout and `event.signal` abort → cancels reviewer cleanly and escalates.
-     - Per-session `/approve off` and `/approve model <spec>` isolation.
-2. **Live installation (only after tests pass & owner approves):**
-   - Symlink `~/.omp/agent/extensions/auto-approve.js -> ~/src/arboreal/omp-auto-approve/index.mjs`.
-   - Verify OMP startup cleanly alongside `air.js` and `antigravity.js` (no duplicate role registration conflicts).
-   - Smoke-test in a disposable directory with `omp --approval-mode always-ask` on one harmless read/command and one intentionally escalated command.
-
-## 9. Resolved Decisions
-
-1. **Language:** Implemented in strict erasable TypeScript (`index.ts`, `src/*.ts`, `test/*.test.ts`), runnable directly in OMP's Bun runtime and Node `>=22.18` (`node --test`) with zero build step and zero runtime dependencies.
-2. **Full denial with reason vs. escalation:** Enabled by default (`autoDeny: true`). The reviewer explicitly chooses `"approve"`, `"deny"` (denies immediately via `resolveToolApproval(id, "deny")` and sends the reason to both the user and the agent via an `aside` message), or `"escalate"` (falls through to the human approval dialog). Override per session via `/approve autodeny off`.
-3. **OMP `tools.approvalMode`:** Left untouched in `~/.omp/agent/config.yml` so the operator opts in per-session/per-project (`--approval-mode always-ask` or `write`) or configures a global default when ready.
+- `/approve` or `/approve status` — Show enabled state, OMP `approvalMode`, resolved reviewer model, `autoDeny`, reviewer memory turn count, global/workspace rule counts, and session counters.
+- `/approve on` / `/approve off` — Enable or pause auto-approval for this parent session.
+- `/approve model <provider/id[:effort]>` / `/approve model reset` — Override or reset the reviewer model for this parent session.
+- `/approve autodeny on|off` — Toggle immediate deny vs. escalate on `"deny"` verdicts.
+- `/approve rules` — Inspect loaded global and workspace `owner-rules.md` ledgers.
+- `/approve rules add <rule>` — Manually append a sanitized, deduplicated rule to `<workspace>/.omp/owner-rules.md`.
+- `/approve reset` — Clear the current parent session's in-memory reviewer conversation without touching `owner-rules.md` or session overrides.
+- `/approve help` — Show command reference.
