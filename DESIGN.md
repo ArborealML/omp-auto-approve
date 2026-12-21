@@ -1,6 +1,6 @@
 # omp-auto-approve — Design & Implementation Plan
 
-**Status:** Planned (awaiting owner approval before implementation)
+**Status:** Implemented & validated (TypeScript, zero runtime dependencies)
 **Target OMP version:** Oh My Pi `19.8.2` (verified against `ArborealML/oh-my-pi` source)
 **Related repositories:**
 - `ArborealML/oh-my-pi` (host runtime & extension API)
@@ -38,17 +38,22 @@ Verified directly against `packages/coding-agent/src/tools/approval.ts` and `pac
 - **Resolution event:** `pi.on("tool_approval_resolved", (event, ctx) => ...)` reports `{ approvalId, toolName, approved, reason, by: "local" | "extension" }`.
 - **Model role registration:** `pi.registerModelRole("approval", ...)` integrates with `/model`. Note: `omp-antigravity` may also register `"approval"`, so registration must be guarded/idempotent.
 
-## 3. Proposed File Layout
+## 3. Implemented File Layout
 
 ```text
 omp-auto-approve/
-├── index.mjs                  # Extension entry: role registration, hooks, /approve slash command
+├── index.ts                   # Thin OMP entry wiring @oh-my-pi/pi-ai + config/registry
 ├── src/
-│   ├── config.mjs             # Non-secret config loader (~/.omp/agent/auto-approve.json)
-│   ├── reviewer.mjs           # Model resolution, prompt builder, strict JSON parser, completeSimple call
-│   └── sanitize.mjs           # Token/secret redaction for prompts, logs, and notices
+│   ├── extension.ts           # Extension factory: role tag, tool_approval_requested hook, /approve
+│   ├── config.ts              # Non-secret config loader (~/.omp/agent/auto-approve.json)
+│   ├── reviewer.ts            # Model resolution, prompt builder, strict JSON parser, completeSimple call
+│   ├── sanitize.ts            # Token/secret redaction for prompts, logs, and notices
+│   └── types.ts               # Strict structural TypeScript types matching OMP 19.8.2
+├── types/
+│   └── omp-runtime.d.ts       # Ambient declarations for OMP's runtime-provided packages
 ├── test/
-│   └── auto-approve.test.mjs  # Deterministic unit + mock-OMP integration tests (node --test)
+│   └── auto-approve.test.ts   # Deterministic unit + mock-OMP integration tests (node --test)
+├── tsconfig.json              # Strict erasable TypeScript config
 ├── package.json               # Zero runtime dependencies, pure ESM
 ├── README.md
 ├── DESIGN.md
@@ -78,17 +83,16 @@ The handler returns immediately (escalating to the human dialog) without invokin
 - No eligible non-blocked reviewer model + API key/auth can be resolved
 
 When the reviewer runs:
-- Prompt includes: workspace `cwd`, `toolName`, `approvalMode`, `reason`, `prompt.summary` + bounded `prompt.full`, and a bounded, secret-sanitized tail of recent user/assistant messages from `ctx.sessionManager.getBranch()`.
+- Prompt includes: workspace `cwd`, `toolName`, `approvalMode`, `reason`, `prompt.compact`, `prompt.shellCommand` (when present), `prompt.full`, and a bounded, secret-sanitized tail of recent user/assistant messages from `ctx.sessionManager.getBranch()`.
 - Reviewer must return strict JSON:
   ```json
-  {"decision":"approve"|"reject"|"escalate","reason":"one concise sentence"}
+  {"decision":"approve"|"deny"|"escalate","reason":"one concise sentence"}
   ```
+  (`"reject"` is also normalized to `"deny"`.)
 - Handling verdicts:
-  - `"approve"` → `ctx.resolveToolApproval(event.approvalId, "once")`. **Never** passes `"session"` or `{ grant, always: true }`. Emits a concise info notification (`[auto-approve] Approved <tool>: <reason>`).
-  - `"reject"` → configurable via `autoDeny` (see Open Decisions below):
-    - If `autoDeny: false` (recommended default): escalate to the human dialog with a warning notice showing the reviewer's concern, avoiding false-positive silent denials.
-    - If `autoDeny: true`: call `ctx.resolveToolApproval(event.approvalId, "deny")` with notice.
-  - `"escalate"`, timeout, network/provider error, empty reply, or malformed JSON → escalate to the human dialog cleanly.
+  - `"approve"` → `ctx.resolveToolApproval(event.approvalId, "once")`. **Never** passes `"session"` or `{ grant, always: true }`. Emits a concise info notification (`[auto-approve] ALLOW_ONCE <tool> — <reason>`).
+  - `"deny"` → when `autoDeny` is `true` (default), calls `ctx.resolveToolApproval(event.approvalId, "deny")`, notifies the user with the denial reason, and delivers the reason to the agent via `pi.sendMessage(..., { deliverAs: "aside", triggerTurn: false })` so the model knows *why* the call was denied. When `autoDeny` is `false` (`/approve autodeny off`), escalates to the human dialog with the reviewer's warning.
+  - `"escalate"`, timeout, network/provider error, empty reply, or malformed JSON → escalates to the human dialog cleanly.
 
 ## 6. Configuration (`~/.omp/agent/auto-approve.json`)
 
@@ -101,7 +105,7 @@ Override path with `OMP_AUTO_APPROVE_CONFIG`. Non-secret settings only:
   "fallbackRole": "default",
   "model": "",
   "timeoutMs": 25000,
-  "autoDeny": false,
+  "autoDeny": true,
   "blockedProviders": ["agy"],
   "alwaysEscalateTools": [],
   "maxContextMessages": 8,
@@ -140,10 +144,8 @@ Per-session state is keyed by `ctx.sessionManager.getSessionId()` (so subagents 
    - Verify OMP startup cleanly alongside `air.js` and `antigravity.js` (no duplicate role registration conflicts).
    - Smoke-test in a disposable directory with `omp --approval-mode always-ask` on one harmless read/command and one intentionally escalated command.
 
-## 9. Open Decisions (Awaiting Owner Sign-Off)
+## 9. Resolved Decisions
 
-1. **`autoDeny` default on a reviewer `"reject"` verdict:**
-   - Option A (recommended): `autoDeny: false` — escalate `"reject"` verdicts to the human dialog with the reviewer's warning so false positives never silently block legitimate work.
-   - Option B: `autoDeny: true` — immediately call `ctx.resolveToolApproval(id, "deny")` on `"reject"`.
-2. **OMP `tools.approvalMode` in `~/.omp/agent/config.yml`:**
-   - Leave unset (`yolo`) during rollout so you opt in per-session/per-project (`omp --approval-mode write` or `always-ask`), or set a default mode in `config.yml`?
+1. **Language:** Implemented in strict erasable TypeScript (`index.ts`, `src/*.ts`, `test/*.test.ts`), runnable directly in OMP's Bun runtime and Node `>=22.18` (`node --test`) with zero build step and zero runtime dependencies.
+2. **Full denial with reason vs. escalation:** Enabled by default (`autoDeny: true`). The reviewer explicitly chooses `"approve"`, `"deny"` (denies immediately via `resolveToolApproval(id, "deny")` and sends the reason to both the user and the agent via an `aside` message), or `"escalate"` (falls through to the human approval dialog). Override per session via `/approve autodeny off`.
+3. **OMP `tools.approvalMode`:** Left untouched in `~/.omp/agent/config.yml` so the operator opts in per-session/per-project (`--approval-mode always-ask` or `write`) or configures a global default when ready.
